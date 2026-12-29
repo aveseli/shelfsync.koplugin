@@ -102,6 +102,8 @@ def main():
         return
     if args.apply != len(moves):
         raise SystemExit("Plan changed; no files moved")
+    if not moves:
+        return
     for source, target, _, _ in moves:
         if target.exists() or target.is_symlink() or target.parent.is_symlink():
             raise SystemExit(f"Trash destination is already in use: {target}")

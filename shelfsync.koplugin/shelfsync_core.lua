@@ -10,8 +10,11 @@ confirmed deletions to a device-local trash, never permanently deleting books.
 --]]
 
 local ShelfSync = {}
+local Files = require("shelfsync_files")
 
 local MAX_PAGES = 50
+local MAX_EPUB_ENTRIES = 20000
+local MAX_EPUB_METADATA_BYTES = 1024 * 1024
 
 -- Formats whose embedded metadata can be compared by a deep check
 local DEEP_CHECK_FORMATS = { epub = true, kepub = true }
@@ -50,7 +53,9 @@ local function hash(str)
 end
 
 local function utf8char(cp)
-    if cp < 0x80 then
+    if not cp or cp < 1 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
+        return "\239\191\189"
+    elseif cp < 0x80 then
         return string.char(cp)
     elseif cp < 0x800 then
         return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
@@ -79,6 +84,23 @@ local function parseAttrs(str)
     return attrs
 end
 
+-- Compare normalized HTTP origins. Reject userinfo and characters whose
+-- interpretation can differ between URI parsers.
+function ShelfSync.origin(url)
+    if type(url) ~= "string" or url:find("[%c%s\\]") then return nil end
+    local scheme, authority = url:match("^(%a+)://([^/?#]+)")
+    if not scheme then return nil end
+    scheme = scheme:lower()
+    if scheme ~= "http" and scheme ~= "https" then return nil end
+    local host, port = authority:match("^(%[[%x:.]+%]):(%d+)$")
+    if not host then host, port = authority:match("^([%w_.%-]+):(%d+)$") end
+    host = host or authority:match("^(%[[%x:.]+%])$") or authority:match("^([%w_.%-]+)$")
+    if not host then return nil end
+    port = port and tonumber(port) or (scheme == "https" and 443 or 80)
+    if port < 1 or port > 65535 then return nil end
+    return scheme .. "://" .. host:lower() .. ":" .. port
+end
+
 function ShelfSync.absoluteUrl(base, href)
     if href:match("^%a[%w+.%-]*:") then
         return href
@@ -94,7 +116,8 @@ function ShelfSync.absoluteUrl(base, href)
     elseif href:sub(1, 1) == "?" then
         return scheme .. "//" .. authority .. path .. href
     end
-    return scheme .. "//" .. authority .. path:gsub("[^/]*$", "") .. href
+    local directory = path == "" and "/" or path:gsub("[^/]*$", "")
+    return scheme .. "//" .. authority .. directory .. href
 end
 
 local function formatOf(href, mime)
@@ -211,6 +234,32 @@ function ShelfSync.fileName(entry, link)
     return name .. "." .. (FILE_EXT[link.format] or link.format)
 end
 
+local function chooseFilename(cfg, io_, owners, key, entry, link)
+    local base = ShelfSync.fileName(entry, link)
+    local uuid = Files.uuidOf(key)
+    for attempt = 0, 16 do
+        local candidate = base
+        if attempt > 0 then
+            -- Put the disambiguator first so filename truncation can't cut it off.
+            local tag = hash(key) .. (attempt == 1 and "" or "-" .. attempt)
+            candidate = "[" .. tag .. "] " .. candidate
+        end
+        local file = io_.sanitize(candidate, cfg.dir)
+        if Files.format(file) == link.format then
+            local owner = owners[file:lower()]
+            if owner == nil or owner == key then
+                local path = cfg.dir .. "/" .. file
+                if not io_.exists(path) then return file, path, false end
+                if DEEP_CHECK_FORMATS[link.format] and uuid and io_.readMetadata
+                        and (not io_.isFile or io_.isFile(path))
+                        and Files.matchesEpub(io_.readMetadata(path), uuid) then
+                    return file, path, true -- Only adopt an existing file with confirmed identity.
+                end
+            end
+        end
+    end
+end
+
 --- Runs one sync.
 -- With cfg.deep_check, books already downloaded are fetched again and replaced if
 -- the metadata inside the file differs. That catches edits the feed doesn't show,
@@ -239,21 +288,30 @@ function ShelfSync.run(cfg, history, io_)
     end
     progress("Checking shelf…")
 
+    local origin = ShelfSync.origin(cfg.url)
+    if not origin then
+        result.error = "Invalid shelf address"
+        return result
+    end
     local entries, seen, present, pages = {}, {}, {}, 0
     local page_url = cfg.url
     while page_url and not seen[page_url] and pages < MAX_PAGES do
+        if ShelfSync.origin(page_url) ~= origin then
+            result.error = "OPDS pagination left the configured server"
+            return result
+        end
         seen[page_url] = true
         pages = pages + 1
         local fetch_start = now()
         local body, err, unreachable = io_.fetch(page_url)
         timing("feed page " .. pages, fetch_start, body and #body)
         if not body then
-            result.error = err
+            result.error = err or "Could not read the OPDS feed"
             result.unreachable = unreachable
             return result
         end
-        if not body:find("<feed", 1, true) then
-            result.error = "Not an OPDS feed: " .. page_url
+        if not body:find("<feed[%s>]") or not body:match("</feed>%s*$") then
+            result.error = "Not a complete OPDS feed"
             return result
         end
         local feed = ShelfSync.parseFeed(body, page_url)
@@ -263,93 +321,129 @@ function ShelfSync.run(cfg, history, io_)
         end
         page_url = feed.next_url
     end
+    if page_url then
+        result.error = "OPDS pagination did not complete (loop or page limit)"
+        return result
+    end
 
     if not io_.makePath(cfg.dir) then
         result.error = "Could not create folder: " .. cfg.dir
         return result
     end
 
-    -- The mirror may also keep tracking files no longer on the shelf.
-    -- In ordinary sync, a book removed from the shelf is forgotten.
-    local new_history = {}
-    for i, entry in ipairs(entries) do
-        local step = string.format(" %s (%d/%d)", entry.title, i, #entries)
-        local link = ShelfSync.pickLink(entry, cfg.formats)
-        local key = entry.id or (link and link.href)
-        if not link then
-            table.insert(result.skipped, entry.title)
-            if key then new_history[key] = history[key] end
-        elseif not new_history[key] then
-            result.total = result.total + 1
-            local meta = ShelfSync.metaFingerprint(entry, link)
-            local prev = history[key]
-            if type(prev) == "string" then -- history from before metadata tracking
-                prev = { file = prev }
+    -- Reserve historical paths, including books no longer on the shelf. Older
+    -- versions could map two books to one pathname; don't update either copy.
+    local owners = {}
+    for key, item in pairs(history) do
+        item = Files.historyItem(item)
+        if item and Files.safeName(item.file) then
+            local name = item.file:lower()
+            if owners[name] == nil then owners[name] = key else owners[name] = false end
+        end
+    end
+
+    local function updateFile(entry, link, prev, path, step)
+        local meta = ShelfSync.metaFingerprint(entry, link)
+        local changed = prev.meta and prev.meta ~= meta
+        local deep = cfg.deep_check and DEEP_CHECK_FORMATS[link.format] and io_.readMetadata
+        local signature = prev.signature
+        if io_.isFile and io_.exists(path) and not io_.isFile(path) then
+            table.insert(result.failed, entry.title .. ": destination is not a regular file; left unchanged")
+            return prev
+        end
+        -- A book intentionally deleted on the device stays deleted.
+        if cfg.update_metadata and (changed or deep) and io_.exists(path) then
+            progress((changed and "Updating" or "Checking") .. step)
+            local tmp = path .. ".new"
+            local dl_start = now()
+            local ok, err = io_.download(link.href, tmp)
+            timing((changed and "update: " or "check: ") .. entry.title, dl_start,
+                ok and io_.size and io_.size(tmp))
+            if ok then
+                local replace = changed
+                if not replace then
+                    result.checked = result.checked + 1
+                    local old_meta, new_meta = io_.readMetadata(path), io_.readMetadata(tmp)
+                    replace = old_meta ~= nil and new_meta ~= nil and old_meta ~= new_meta
+                end
+                if not replace then
+                    io_.remove(tmp)
+                elseif io_.replace(tmp, path) then
+                    signature = not DEEP_CHECK_FORMATS[link.format] and io_.signature and io_.signature(path) or nil
+                    table.insert(result.updated, { title = entry.title, path = path })
+                else
+                    io_.remove(tmp)
+                    ok, err = false, "Could not replace file"
+                end
             end
+            if not ok then
+                table.insert(result.failed, entry.title .. ": " .. tostring(err))
+                if changed then meta = prev.meta end -- Retry next time.
+            end
+        end
+        return { file = prev.file, meta = meta, signature = signature }
+    end
+
+    -- The mirror may keep tracking files no longer on the shelf. In ordinary
+    -- sync, a book removed from the shelf is forgotten.
+    local new_history, processed = {}, {}
+    for i, entry in ipairs(entries) do
+        local preferred = ShelfSync.pickLink(entry, cfg.formats)
+        local key = entry.id or (preferred and preferred.href)
+        local step = string.format(" %s (%d/%d)", entry.title, i, #entries)
+        if not key then
+            table.insert(result.skipped, entry.title)
+        elseif not processed[key] then
+            processed[key] = true
+            local prev = Files.historyItem(history[key])
             if prev then
-                -- Downloaded before. Replace it if its metadata changed, keeping the
-                -- file name so reading progress stays attached. A book deleted on
-                -- the device stays deleted.
-                local path = cfg.dir .. "/" .. prev.file
-                local changed = prev.meta and prev.meta ~= meta
-                local deep = cfg.deep_check and DEEP_CHECK_FORMATS[link.format] and io_.readMetadata
-                local signature = prev.signature
-                if cfg.update_metadata and (changed or deep) and io_.exists(path) then
-                    progress((changed and "Updating" or "Checking") .. step)
-                    local tmp = path .. ".new"
-                    local dl_start = now()
-                    local ok, err = io_.download(link.href, tmp)
-                    timing((changed and "update: " or "check: ") .. entry.title, dl_start,
-                        ok and io_.size and io_.size(tmp))
-                    if ok then
-                        local replace = changed
-                        if not replace then
-                            result.checked = result.checked + 1
-                            local old_meta, new_meta = io_.readMetadata(path), io_.readMetadata(tmp)
-                            replace = old_meta ~= nil and new_meta ~= nil and old_meta ~= new_meta
-                        end
-                        if not replace then
-                            io_.remove(tmp)
-                        elseif io_.replace(tmp, path) then
-                            signature = not DEEP_CHECK_FORMATS[link.format] and io_.signature and io_.signature(path) or nil
-                            table.insert(result.updated, { title = entry.title, path = path })
-                        else
-                            io_.remove(tmp)
-                            ok, err = false, "Could not replace file"
-                        end
-                    end
-                    if not ok then
-                        table.insert(result.failed, entry.title .. ": " .. tostring(err))
-                        if changed then
-                            meta = prev.meta -- retry next time
-                        end
+                new_history[key] = prev
+                local format = Files.format(prev.file)
+                if not format or owners[prev.file:lower()] ~= key then
+                    table.insert(result.failed, entry.title .. ": unsafe or shared local filename; left unchanged")
+                else
+                    -- Changing the preferred or available format must never put
+                    -- e.g. EPUB bytes in a .mobi file or detach reading progress.
+                    local same_format = ShelfSync.pickLink(entry, { format })
+                    if same_format then
+                        result.total = result.total + 1
+                        new_history[key] = updateFile(entry, same_format, prev, cfg.dir .. "/" .. prev.file, step)
+                    else
+                        table.insert(result.skipped, entry.title .. " (local " .. format .. " no longer offered; kept)")
                     end
                 end
-                new_history[key] = { file = prev.file, meta = meta, signature = signature }
-            else
-                local filename = io_.sanitize(ShelfSync.fileName(entry, link), cfg.dir)
-                local path = cfg.dir .. "/" .. filename
-                local ok, err, signature = true, nil, nil
-                if not io_.exists(path) then
-                    progress("Downloading" .. step)
-                    local dl_start = now()
-                    ok, err = io_.download(link.href, path)
-                    timing("download: " .. entry.title, dl_start, ok and io_.size and io_.size(path))
+            elseif preferred then
+                result.total = result.total + 1
+                local filename, path, exists = chooseFilename(cfg, io_, owners, key, entry, preferred)
+                if not filename then
+                    table.insert(result.failed, entry.title .. ": could not reserve a unique filename")
+                else
+                    local ok, err = true, nil
+                    local signature
+                    if not exists then
+                        progress("Downloading" .. step)
+                        local dl_start = now()
+                        ok, err = io_.download(preferred.href, path)
+                        timing("download: " .. entry.title, dl_start, ok and io_.size and io_.size(path))
+                        if ok then
+                            signature = not DEEP_CHECK_FORMATS[preferred.format] and io_.signature and io_.signature(path) or nil
+                            table.insert(result.downloaded, entry.title)
+                        end
+                    end
                     if ok then
-                        signature = not DEEP_CHECK_FORMATS[link.format] and io_.signature and io_.signature(path) or nil
-                        table.insert(result.downloaded, entry.title)
+                        owners[filename:lower()] = key
+                        new_history[key] = { file = filename, meta = ShelfSync.metaFingerprint(entry, preferred), signature = signature }
                     else
                         table.insert(result.failed, entry.title .. ": " .. tostring(err))
                     end
                 end
-                if ok then
-                    new_history[key] = { file = filename, meta = meta, signature = signature }
-                end
+            else
+                table.insert(result.skipped, entry.title)
             end
         end
     end
     if cfg.mirror_trash then
-        require("shelfsync_mirror").reconcile(cfg, history, new_history, present, page_url == nil, io_, result)
+        require("shelfsync_mirror").reconcile(cfg, history, new_history, present, io_, result)
     end
     timing("total", started)
     result.history = new_history
@@ -357,12 +451,14 @@ function ShelfSync.run(cfg, history, io_)
 end
 
 --- File and network access for ShelfSync.run, using KOReader's libraries.
-function ShelfSync.koreaderIO(username, password, progress_file)
+function ShelfSync.koreaderIO(username, password, progress_file, shelf_url)
     local http = require("socket.http")
     local lfs = require("libs/libkoreader-lfs")
     local socket = require("socket")
     local socketutil = require("socketutil")
     local util = require("util")
+    local attributes = lfs.symlinkattributes or lfs.attributes
+    local shelf_origin = ShelfSync.origin(shelf_url)
 
     if username == "" then username = nil end
     if password == "" then password = nil end
@@ -374,12 +470,26 @@ function ShelfSync.koreaderIO(username, password, progress_file)
             or err:find("host or service not provided", 1, true) or err:find("No route", 1, true)
     end
 
-    -- Follows redirects itself, so credentials are only ever sent to the original host
-    local function request(req_url, make_sink, block_timeout, total_timeout, no_redirect)
-        local origin = req_url:match("^%a+://[^/?#]+")
+    -- Anchor authentication to the configured server, not to the URL that
+    -- a feed or redirect supplied. Public external downloads stay anonymous.
+    local function request(req_url, make_sink, block_timeout, total_timeout, stay_on_server, no_redirect)
+        if not shelf_origin then return nil, "Invalid shelf address" end
+        local https = shelf_origin:match("^https:") ~= nil
+        local use_credentials = true
         for _ = 1, 5 do
-            local same_origin = req_url:match("^%a+://[^/?#]+") == origin
+            local origin = ShelfSync.origin(req_url)
+            if not origin then return nil, "Invalid HTTP URL" end
+            local same_origin = origin == shelf_origin
+            if stay_on_server and not same_origin then return nil, "Request left the configured server" end
+            if https and origin:match("^http:") then return nil, "Refused insecure HTTP request" end
+            https = https or origin:match("^https:") ~= nil
+            use_credentials = use_credentials and same_origin
             socketutil:set_timeout(block_timeout, total_timeout)
+            local sink, sink_error = make_sink()
+            if not sink then
+                socketutil:reset_timeout()
+                return nil, sink_error or "Could not open download file"
+            end
             local code, headers, status = socket.skip(1, http.request{
                 url = req_url,
                 method = "GET",
@@ -387,9 +497,9 @@ function ShelfSync.koreaderIO(username, password, progress_file)
                     ["Accept-Encoding"] = "identity",
                     ["User-Agent"] = socketutil.USER_AGENT,
                 },
-                sink = make_sink(),
-                user = same_origin and username or nil,
-                password = same_origin and password or nil,
+                sink = sink,
+                user = use_credentials and username or nil,
+                password = use_credentials and password or nil,
                 redirect = false,
             })
             socketutil:reset_timeout()
@@ -399,11 +509,7 @@ function ShelfSync.koreaderIO(username, password, progress_file)
             local location = headers and headers.location
             if code >= 300 and code < 400 and location then
                 if no_redirect then return nil, "Unexpected redirect" end
-                local next_url = ShelfSync.absoluteUrl(req_url, location)
-                if req_url:match("^https:") and next_url:match("^http:") then
-                    return nil, "Refused insecure redirect to " .. next_url
-                end
-                req_url = next_url
+                req_url = ShelfSync.absoluteUrl(req_url, location)
             elseif code == 200 then
                 return true
             elseif code == 401 or code == 403 then
@@ -431,7 +537,7 @@ function ShelfSync.koreaderIO(username, password, progress_file)
         local ok, err, unreachable = request(feed_url, function()
             chunks = {}
             return socketutil.table_sink(chunks)
-        end, 5, 60, no_redirect) -- short connect timeout: fail fast when away from home
+        end, 5, 60, true, no_redirect) -- short connect timeout: fail fast when away from home
         if not ok then
             return nil, err, unreachable
         end
@@ -443,14 +549,30 @@ function ShelfSync.koreaderIO(username, password, progress_file)
     end
 
     function io_.download(book_url, path)
+        if attributes(path, "mode") then return nil, "Download destination already exists" end
         local part = path .. ".part"
+        for i = 1, 16 do
+            if not attributes(part, "mode") then break end
+            part = path .. ".part-" .. i
+        end
+        if attributes(part, "mode") then return nil, "No free temporary download path" end
+        local handle, owned_part
+        local function closeHandle()
+            if handle then pcall(handle.close, handle); handle = nil end
+        end
         local ok, err = request(book_url, function()
-            return socketutil.file_sink(io.open(part, "wb"))
+            closeHandle()
+            local open_error
+            handle, open_error = io.open(part, "wb")
+            owned_part = owned_part or handle ~= nil
+            return socketutil.file_sink(handle, open_error)
         end, socketutil.FILE_BLOCK_TIMEOUT, 900)
-        if ok and (lfs.attributes(part, "size") or 0) > 0 and os.rename(part, path) then
+        closeHandle()
+        if ok and (lfs.attributes(part, "size") or 0) > 0 and not attributes(path, "mode")
+                and os.rename(part, path) then
             return true
         end
-        os.remove(part)
+        if owned_part then os.remove(part) end
         return nil, err or "Could not save file"
     end
 
@@ -461,10 +583,15 @@ function ShelfSync.koreaderIO(username, password, progress_file)
     end
 
     function io_.exists(path)
-        return lfs.attributes(path, "mode") ~= nil
+        return attributes(path, "mode") ~= nil
+    end
+
+    function io_.isFile(path)
+        return attributes(path, "mode") == "file"
     end
 
     function io_.replace(from, to)
+        if not io_.isFile(from) or not io_.isFile(to) then return false end
         return os.rename(from, to) and true or false
     end
 
@@ -482,7 +609,6 @@ function ShelfSync.koreaderIO(username, password, progress_file)
         -- Never overwrite an earlier trash entry, and don't move directories or sidecars.
         local target_dir = trash .. "/" .. uuid
         local target = target_dir .. "/" .. file
-        local attributes = lfs.symlinkattributes or lfs.attributes
         if attributes(path, "mode") ~= "file" or attributes(target, "mode") then return false end
         for _, dir in ipairs({ trash, target_dir }) do
             local mode = attributes(dir, "mode")
@@ -492,21 +618,36 @@ function ShelfSync.koreaderIO(username, password, progress_file)
         return os.rename(path, target) and true or false
     end
 
-    -- The OPF <metadata> block of an EPUB, or nil
+    -- Use the package named by container.xml, not an arbitrary .opf entry.
+    -- Reader:extractToMemory allocates the uncompressed entry size up front.
     function io_.readMetadata(path)
+        if not io_.isFile(path) then return nil end
         local ok, Archiver = pcall(require, "ffi/archiver")
-        if not ok then
-            return nil
-        end
+        if not ok then return nil end
         local arc = Archiver.Reader:new()
-        if not arc:open(path) then
-            return nil
+        if not arc:open(path) then return nil end
+        local function readEntry(name)
+            local count = 0
+            for entry in arc:iterate() do
+                count = count + 1
+                if count > MAX_EPUB_ENTRIES then return nil end
+                if entry.path == name then
+                    if entry.mode ~= "file" or entry.size < 1 or entry.size > MAX_EPUB_METADATA_BYTES then
+                        return nil
+                    end
+                    return arc:extractToMemory(name)
+                end
+            end
         end
+        local container = readEntry("META-INF/container.xml")
         local opf
-        for entry in arc:iterate() do
-            if entry.mode == "file" and entry.path:lower():match("%.opf$") then
-                opf = arc:extractToMemory(entry.path)
-                break
+        for tag, attrs in (container or ""):gmatch("<([%w_:.-]+)%s(.-)/?>") do
+            if tag:gsub("^.-:", "") == "rootfile" then
+                local a = parseAttrs(attrs)
+                if a["media-type"] == "application/oebps-package+xml" and a["full-path"] then
+                    opf = readEntry(a["full-path"])
+                    break
+                end
             end
         end
         arc:close()

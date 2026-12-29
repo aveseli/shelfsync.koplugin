@@ -2,57 +2,56 @@
 -- A missing shelf entry is only a candidate; CWA must also confirm its UUID
 -- no longer exists anywhere in the library.
 local Mirror = {}
+local Files = require("shelfsync_files")
 
-local UUID = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
-
-local function uuidOf(key)
-    local uuid = type(key) == "string" and key:lower():match("^urn:uuid:(.+)$")
-    return uuid and uuid:match(UUID)
+local function responseUuid(body)
+    if not body or not body:match("^%s*{") then return nil end
+    local id = body:match('"uuid"%s*:%s*"([%x%-]+)"')
+    return id and Files.uuidOf("urn:uuid:" .. id)
 end
 
-local function bookFile(file)
-    return type(file) == "string" and not file:match("^%.")
-        and not file:find("[/\\:%z\1-\31]") and file:match("%.[%w]+$")
-end
-
-local function historyItem(item)
-    return type(item) == "string" and { file = item } or item
-end
-
-local function matchesEpub(metadata, uuid)
-    for identifier in (metadata or ""):lower():gmatch("<[%w_:.-]*identifier[^>]*>(.-)</[%w_:.-]*identifier>") do
-        local value = identifier:match("^%s*(.-)%s*$"):gsub("^urn:uuid:", "")
-        if value == uuid then return true end
+local function matchesFile(candidate, io_)
+    local format = Files.format(candidate.item.file)
+    if (format == "epub" or format == "kepub") and io_.readMetadata then
+        return Files.matchesEpub(io_.readMetadata(candidate.path), candidate.uuid)
+    elseif candidate.item.signature and io_.signature then
+        return io_.signature(candidate.path) == candidate.item.signature
     end
     return false
 end
 
-function Mirror.reconcile(cfg, history, new_history, present, complete, io_, result)
+-- Called only after all pages of the shelf have been loaded successfully.
+function Mirror.reconcile(cfg, history, new_history, present, io_, result)
     if not cfg.mirror_trash then return end
     local origin = cfg.url:match("^(https?://[^/?#]+)/opds/shelf/%d+/?$")
-    local occupied, candidates = {}, {}
+    local occupied, candidates, present_uuids = {}, {}, {}
+    for key in pairs(present) do
+        local uuid = Files.uuidOf(key)
+        if uuid then present_uuids[uuid] = true end
+    end
     for key, item in pairs(new_history) do
-        local old = historyItem(item)
-        if present[key] and old and bookFile(old.file) then occupied[old.file:lower()] = true end
+        local old = Files.historyItem(item)
+        if present[key] and old and Files.safeName(old.file) then occupied[old.file:lower()] = true end
     end
     local names = {}
     for key, item in pairs(history) do
-        item = historyItem(item)
-        if item and bookFile(item.file) then
+        item = Files.historyItem(item)
+        if item and Files.safeName(item.file) then
             local name = item.file:lower()
             names[name] = (names[name] or 0) + 1
             local path = cfg.dir .. "/" .. item.file
             if not present[key] and io_.exists(path) then
                 new_history[key] = item -- Keep tracking through errors or removal from the shelf only.
-                local uuid = uuidOf(key)
+                local uuid = Files.uuidOf(key)
                 local open_name = cfg.open_file and cfg.open_file:match("([^/]+)$")
-                if uuid and not occupied[name] and (not open_name or open_name:lower() ~= name) then
+                if uuid and not present_uuids[uuid] and not occupied[name]
+                        and (not open_name or open_name:lower() ~= name) then
                     candidates[#candidates + 1] = { key = key, uuid = uuid, path = path, item = item }
                 end
             end
         end
     end
-    if not complete or not origin or #candidates == 0 or not io_.lookup then return end
+    if not origin or #candidates == 0 or not io_.lookup or not io_.archive then return end
 
     -- Require an authenticated, live CWA endpoint and a positive control.
     -- An HTML login page, failed request, or empty library does not prove deletion.
@@ -60,47 +59,35 @@ function Mirror.reconcile(cfg, history, new_history, present, complete, io_, res
     if not stats or not stats:match("^%s*{") or (tonumber(stats:match('"books"%s*:%s*(%d+)')) or 0) < 1 then
         return
     end
-    local control
-    for key in pairs(present) do
-        control = uuidOf(key)
-        if control then break end
-    end
+    local control = next(present_uuids)
     if not control then return end
-    local check = io_.lookup(origin .. "/ajax/book/" .. control)
-    if not check or not check:match("^%s*{") or check:match('"uuid"%s*:%s*"([%x%-]+)"') ~= control then
-        return
-    end
+    local control_url = origin .. "/ajax/book/" .. control
+    if responseUuid(io_.lookup(control_url)) ~= control then return end
 
     table.sort(candidates, function(a, b) return a.key < b.key end)
     local verified = {}
     for _, candidate in ipairs(candidates) do
-        local file = candidate.item.file
-        if names[file:lower()] == 1 then
-            local metadata, signature
-            if file:lower():match("%.epub$") and io_.readMetadata then
-                metadata = io_.readMetadata(candidate.path)
-            elseif candidate.item.signature and io_.signature then
-                signature = io_.signature(candidate.path)
-            end
-            if matchesEpub(metadata, candidate.uuid) or (signature and signature == candidate.item.signature) then
-                local response = io_.lookup(origin .. "/ajax/book/" .. candidate.uuid)
-                if response == "" then -- CWA's documented-by-implementation missing-book response.
-                    verified[#verified + 1] = candidate
-                elseif not response or not response:match("^%s*{")
-                        or response:match('"uuid"%s*:%s*"([%x%-]+)"') ~= candidate.uuid then
-                    return -- Fail closed before moving any books if one lookup is unexpected.
-                end
+        if names[candidate.item.file:lower()] == 1 and matchesFile(candidate, io_) then
+            local response = io_.lookup(origin .. "/ajax/book/" .. candidate.uuid)
+            if response == "" then -- CWA uses an empty response for an unknown UUID.
+                verified[#verified + 1] = candidate
+            elseif responseUuid(response) ~= candidate.uuid then
+                return -- Fail closed before moving any books if one lookup is unexpected.
             end
         end
     end
+    -- Recheck the server and local file identities after the lookup batch.
+    if #verified == 0 or responseUuid(io_.lookup(control_url)) ~= control then return end
     result.archived = {}
     for _, candidate in ipairs(verified) do
-        local ok = io_.archive(candidate.path, cfg.mirror_trash, candidate.uuid, candidate.item.file)
-        if ok then
-            new_history[candidate.key] = nil
-            result.archived[#result.archived + 1] = candidate.item.file
-        else
-            result.failed[#result.failed + 1] = "Could not move to Shelf sync trash: " .. candidate.item.file
+        if matchesFile(candidate, io_) then
+            local ok = io_.archive(candidate.path, cfg.mirror_trash, candidate.uuid, candidate.item.file)
+            if ok then
+                new_history[candidate.key] = nil
+                result.archived[#result.archived + 1] = candidate.item.file
+            else
+                result.failed[#result.failed + 1] = "Could not move to Shelf sync trash: " .. candidate.item.file
+            end
         end
     end
 end

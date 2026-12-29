@@ -21,7 +21,7 @@ local function case(opt)
     local c = { url = root .. "/opds/shelf/3", dir = dir, formats = { "epub" },
         mirror_trash = opt.off and nil or "/mnt/us/.shelfsync-trash", open_file = opt.open }
     if opt.off then c.mirror_trash = nil end
-    local changes, lookups = {}, 0
+    local changes, lookups, metadata_reads, control_reads = {}, 0, 0, 0
     local history = {
         [key[1]] = { file = "Active.epub" },
         [key[2]] = { file = "Deleted.epub" },
@@ -43,7 +43,11 @@ local function case(opt)
         makePath = function() return true end,
         exists = function() return true end,
         readMetadata = function(path)
-            if path:match("/Deleted%.epub$") then return "<dc:identifier id='uuid'>urn:uuid:" .. u[2] .. "</dc:identifier>" end
+            if path:match("/Deleted%.epub$") then
+                metadata_reads = metadata_reads + 1
+                local uuid = opt.replaced and metadata_reads > 1 and u[4] or u[2]
+                return "<dc:identifier id='uuid'>urn:uuid:" .. uuid .. "</dc:identifier>"
+            end
             if path:match("/Off shelf%.epub$") then return "<dc:identifier>" .. u[3] .. "</dc:identifier>" end
             if path:match("/Shared%.epub$") then return "<dc:identifier>" .. u[8] .. "</dc:identifier>" end
             return "<dc:title>Not the tracked book</dc:title>"
@@ -53,7 +57,11 @@ local function case(opt)
             lookups = lookups + 1
             if url == root .. "/opds/stats" then return opt.bad_stats and "<html/>" or '{"books":72}' end
             local id = url:match("/ajax/book/(.*)$")
-            if id == u[1] or id == u[9] then return opt.bad_control and "" or ('{"uuid":"' .. id .. '"}') end
+            if id == u[1] or id == u[9] then
+                control_reads = control_reads + 1
+                if opt.bad_control or (opt.lost_control and control_reads > 1) then return "" end
+                return '{"uuid":"' .. id .. '"}'
+            end
             if id == u[3] then return '{"uuid":"' .. id .. '"}' end
             if id == u[5] and opt.bad_lookup then return nil end
             return ""
@@ -76,13 +84,20 @@ assert(count(moved) == 2 and moved[u[2]] and moved[u[5]])
 assert(not r.history[key[2]] and not r.history[key[5]])
 assert(r.history[key[1]] and r.history[key[3]] and r.history[key[4]] and r.history[key[6]])
 assert(r.history[key[8]] and r.history[key[9]])
-for _, opt in ipairs({ {off=true}, {offline=true}, {empty=true}, {loop=true}, {bad_stats=true}, {bad_control=true}, {bad_lookup=true} }) do
+for _, opt in ipairs({ {off=true}, {offline=true}, {empty=true}, {loop=true}, {bad_stats=true},
+        {bad_control=true}, {bad_lookup=true}, {lost_control=true} }) do
     r, moved, n = case(opt)
     assert(count(moved) == 0)
-    if opt.loop then assert(n == 0 and r.history[key[2]]) end
+    if opt.loop then assert(n == 0 and r.error and not r.history) end
 end
 r, moved = case({open="/mnt/base-us/Books/Deleted.epub"})
 assert(not moved[u[2]] and moved[u[5]] and r.history[key[2]])
+r, moved = case({replaced=true})
+assert(not moved[u[2]] and moved[u[5]] and r.history[key[2]])
 r, moved = case({move_failed=true})
-assert(r.history[key[2]] and r.history[key[5]] and #r.failed == 2 and #r.archived == 0)
+local archive_errors = 0
+for _, failure in ipairs(r.failed) do
+    if failure:find("Could not move", 1, true) then archive_errors = archive_errors + 1 end
+end
+assert(r.history[key[2]] and r.history[key[5]] and archive_errors == 2 and #r.archived == 0)
 print("mirror safety tests passed")

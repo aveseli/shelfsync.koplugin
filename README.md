@@ -25,8 +25,10 @@ Calibre-Web Automated and the ZenUI/ZenOS plugin.
   progress toast ("Checking Ship of Magic (3/6)").
 - **Downloads safely**: to a temporary file first, renamed only once complete.
 - **Updates books when their metadata changes** in Calibre, keeping the file
-  name so reading progress and highlights stay attached. Title, author, tags,
-  description, publisher and language changes are noticed on every sync.
+  name and format so reading progress and highlights stay attached. A book is
+  left alone if its local format is no longer available. New downloads follow
+  the preferred formats list. Title, author, tags, description, publisher and
+  language changes are noticed on every sync.
   Changes the OPDS feed doesn't show, such as the series, are found by
   comparing the metadata inside the EPUB files: on every *Sync now*, and once
   a day automatically.
@@ -89,17 +91,18 @@ The *Sync shelf now* action can also be assigned to a KOReader gesture.
   metadata into each file it serves when "embed metadata" is on (the default in
   Calibre-Web Automated). Without it, edits may not reach the reader.
 - **Passwords** are stored in plain text in `koreader/settings/shelfsync.lua`,
-  like KOReader's own OPDS plugin does.
+  like KOReader's own OPDS plugin does. Credentials are sent only to the
+  configured HTTP(S) origin, not to external download hosts. Use HTTPS on
+  untrusted networks.
 - **Logs:** `koreader/settings/shelfsync.log`.
 
 ## Development
 
-The sync logic (`shelfsync_core.lua`) is plain Lua with its file and network
-access passed in, so it can be tested on a computer with LuaJIT:
+The sync logic (`shelfsync_core.lua`) can be tested on a computer without a
+Kindle or live server. With LuaJIT and Python 3 installed, run:
 
 ```sh
-luajit spec/sync_spec.lua
-luajit spec/deep_check_spec.lua
+make test
 ```
 
 `main.lua` holds the KOReader side: menu, events, background process, cache

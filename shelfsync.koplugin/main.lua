@@ -18,6 +18,7 @@ local MultiInputDialog = require("ui/widget/multiinputdialog")
 local NetworkMgr = require("ui/network/manager")
 local Notification = require("ui/widget/notification")
 local ShelfSync = require("shelfsync_core")
+local Files = require("shelfsync_files")
 local TextViewer = require("ui/widget/textviewer")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -107,7 +108,7 @@ local function refreshBookInfo()
             "SELECT directory, filesize, filemtime FROM bookinfo WHERE filename = ?;")
         for _, item in pairs(settings:readSetting("history") or {}) do
             local file = type(item) == "table" and item.file or item
-            if type(file) == "string" then
+            if Files.safeName(file) then
                 stmt:bind(file)
                 local row = stmt:step()
                 while row do
@@ -182,7 +183,7 @@ local function normalizeUrl(url)
     return url
 end
 
-local function onSyncDone(result, manual)
+local function onSyncDone(result, manual, scope)
     local log = {}
     if result.error then
         if result.unreachable and not manual then
@@ -199,8 +200,13 @@ local function onSyncDone(result, manual)
                 icon = "notice-warning",
             })
         end
+    elseif scope ~= (settings:readSetting("url") or "") .. "\n" .. get("dir") then
+        writeLog({ "Shelf or folder changed during sync; previous history left intact" })
+        updateZenStatus()
+        return
     else
         settings:saveSetting("history", result.history)
+        settings:saveSetting("history_for", scope)
         if result.checked and result.checked > 0 then
             settings:saveSetting("last_deep_check", os.time())
         end
@@ -239,7 +245,7 @@ local function onSyncDone(result, manual)
             table.insert(log, "  Failed: " .. msg)
         end
         for _, title in ipairs(result.skipped) do
-            table.insert(log, "  No wanted format: " .. title)
+            table.insert(log, "  Skipped: " .. title)
         end
         if #result.downloaded > 0 or #archived > 0 then
             refreshLibraryViews()
@@ -257,7 +263,7 @@ local function onSyncDone(result, manual)
         end
         if #result.failed > 0 and manual then
             UIManager:show(InfoMessage:new{
-                text = T(_("Some books could not be downloaded:\n%1"), table.concat(result.failed, "\n")),
+                text = T(_("Some books could not be synced:\n%1"), table.concat(result.failed, "\n")),
             })
         end
     end
@@ -291,13 +297,14 @@ local function startSync(manual)
         return
     end
     local url = settings:readSetting("url")
-    if not url then
+    if not ShelfSync.origin(url) then
         if manual then
-            UIManager:show(InfoMessage:new{ text = _("Set the shelf address first.") })
+            UIManager:show(InfoMessage:new{ text = _("Set a valid HTTP or HTTPS shelf address first.") })
         end
         return
     end
     local dir = get("dir")
+    local scope = url .. "\n" .. dir
     local cfg = {
         url = url,
         dir = dir,
@@ -308,7 +315,7 @@ local function startSync(manual)
     -- Only the existing managed Kindle Books folder is eligible. Sidecars and
     -- all folders outside Books remain untouched.
     local kindle_root = dir:gsub("/+$", ""):match("^(/mnt/[%a-]+)/Books$")
-    if get("mirror_removed") and (kindle_root == "/mnt/us" or kindle_root == "/mnt/base-us") then
+    if get("mirror_removed") == true and (kindle_root == "/mnt/us" or kindle_root == "/mnt/base-us") then
         cfg.mirror_trash = kindle_root .. "/.shelfsync-trash"
         local reader = package.loaded["apps/reader/readerui"]
         local instance = reader and reader.instance
@@ -321,20 +328,18 @@ local function startSync(manual)
     -- another path), so they aren't downloaded again under a new name.
     local history = settings:readSetting("history") or {}
     local history_for = settings:readSetting("history_for")
-    if history_for ~= url .. "\n" .. dir then
+    if history_for ~= scope then
         local kept = {}
         if history_for and history_for:match("^[^\n]*") == url then
             local lfs = require("libs/libkoreader-lfs")
             for key, item in pairs(history) do
                 local file = type(item) == "table" and item.file or item
-                if type(file) == "string" and lfs.attributes(dir .. "/" .. file, "mode") == "file" then
+                if Files.safeName(file) and lfs.attributes(dir .. "/" .. file, "mode") == "file" then
                     kept[key] = item
                 end
             end
         end
         history = kept
-        settings:saveSetting("history", history)
-        settings:saveSetting("history_for", url .. "\n" .. dir)
     end
     settings:saveSetting("last_attempt", os.time())
     settings:flush()
@@ -342,7 +347,7 @@ local function startSync(manual)
     os.remove(PROGRESS_FILE)
     local pid, read_fd = ffiutil.runInSubProcess(function(_, write_fd)
         local ok, result = pcall(function()
-            return ShelfSync.run(cfg, history, ShelfSync.koreaderIO(username, password, PROGRESS_FILE))
+            return ShelfSync.run(cfg, history, ShelfSync.koreaderIO(username, password, PROGRESS_FILE, cfg.url))
         end)
         if not ok then
             result = { error = tostring(result) }
@@ -385,7 +390,7 @@ local function startSync(manual)
         if not ok or type(result) ~= "table" then
             result = { error = _("Sync stopped unexpectedly.") }
         end
-        onSyncDone(result, manual)
+        onSyncDone(result, manual, scope)
     end
     UIManager:scheduleIn(1, poll)
 end
@@ -477,7 +482,12 @@ function ShelfSyncPlugin:showAddressDialog(touchmenu_instance)
                     text = _("Save"),
                     callback = function()
                         local fields = dialog:getFields()
-                        settings:saveSetting("url", normalizeUrl(fields[1]))
+                        local url = normalizeUrl(fields[1])
+                        if url and not ShelfSync.origin(url) then
+                            UIManager:show(InfoMessage:new{ text = _("Enter a valid HTTP or HTTPS address without credentials in the URL.") })
+                            return
+                        end
+                        settings:saveSetting("url", url)
                         settings:saveSetting("username", fields[2] ~= "" and fields[2] or nil)
                         settings:saveSetting("password", fields[3] ~= "" and fields[3] or nil)
                         settings:flush()
@@ -497,7 +507,7 @@ function ShelfSyncPlugin:showFormatsDialog(touchmenu_instance)
     dialog = InputDialog:new{
         title = _("Formats, most preferred first"),
         input = get("formats"),
-        description = _("The first format the book is available in is downloaded. Books in none of these formats are skipped."),
+        description = _("Choose the preferred format for new downloads. Books already on the Kindle keep their existing format and reading progress."),
         buttons = {
             {
                 {
@@ -638,9 +648,13 @@ function ShelfSyncPlugin:addToMainMenu(menu_items)
             },
             {
                 text = _("Forget download history"),
-                help_text = _("Books are downloaded only once, so deleting a book on the Kindle doesn't bring it back. Forgetting the history downloads every book on the shelf that isn't in the folder."),
+                help_text = _("Clears the list of already downloaded books. The next sync reuses matching EPUB files. Files that cannot be identified may get a separate copy rather than being overwritten."),
                 keep_menu_open = true,
                 callback = function()
+                    if sync_pid then
+                        UIManager:show(InfoMessage:new{ text = _("Wait for the current sync to finish.") })
+                        return
+                    end
                     settings:saveSetting("history", {})
                     settings:flush()
                     UIManager:show(InfoMessage:new{ text = _("Download history cleared."), timeout = 2 })
