@@ -1,6 +1,12 @@
 -- Shared validation for paths read from Shelf Sync's download history.
 local Files = {}
 
+function Files.kindleRoot(directory)
+    if type(directory) ~= "string" then return nil end
+    local root = directory:match("^(/mnt/[%a-]+)/Books/*$")
+    if root == "/mnt/us" or root == "/mnt/base-us" then return root end
+end
+
 function Files.safeName(name)
     return type(name) == "string" and not name:match("^%.")
         and not name:find('[<>:"/\\|?*%c]') and name:match("%.[%w_]+$") ~= nil

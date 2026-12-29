@@ -1,4 +1,4 @@
--- Optional, reversible handling of books deleted from Calibre-Web Automated.
+-- Optional handling of books deleted from Calibre-Web Automated.
 -- A missing shelf entry is only a candidate; CWA must also confirm its UUID
 -- no longer exists anywhere in the library.
 local Mirror = {}
@@ -23,6 +23,8 @@ end
 -- Called only after all pages of the shelf have been loaded successfully.
 function Mirror.reconcile(cfg, history, new_history, present, io_, result)
     if not cfg.mirror_trash then return end
+    local permanent = cfg.permanent_delete == true
+    if (permanent and not io_.deleteBook) or (not permanent and not io_.archive) then return end
     local origin = cfg.url:match("^(https?://[^/?#]+)/opds/shelf/%d+/?$")
     local occupied, candidates, present_uuids = {}, {}, {}
     for key in pairs(present) do
@@ -51,7 +53,7 @@ function Mirror.reconcile(cfg, history, new_history, present, io_, result)
             end
         end
     end
-    if not origin or #candidates == 0 or not io_.lookup or not io_.archive then return end
+    if not origin or #candidates == 0 or not io_.lookup then return end
 
     -- Require an authenticated, live CWA endpoint and a positive control.
     -- An HTML login page, failed request, or empty library does not prove deletion.
@@ -78,15 +80,26 @@ function Mirror.reconcile(cfg, history, new_history, present, io_, result)
     end
     -- Recheck the server and local file identities after the lookup batch.
     if #verified == 0 or responseUuid(io_.lookup(control_url)) ~= control then return end
-    result.archived = {}
+    result.archived, result.deleted = {}, {}
     for _, candidate in ipairs(verified) do
-        if matchesFile(candidate, io_) then
-            local ok = io_.archive(candidate.path, cfg.mirror_trash, candidate.uuid, candidate.item.file)
+        -- For a permanent operation, check this UUID again directly before
+        -- validating and unlinking the local file. On failure, keep tracking it.
+        local still_missing = not permanent or io_.lookup(origin .. "/ajax/book/" .. candidate.uuid) == ""
+        if still_missing and matchesFile(candidate, io_) then
+            local file = candidate.item.file
+            local ok
+            if permanent then
+                ok = io_.deleteBook(cfg.dir, file)
+            else
+                ok = io_.archive(candidate.path, cfg.mirror_trash, candidate.uuid, file)
+            end
             if ok then
                 new_history[candidate.key] = nil
-                result.archived[#result.archived + 1] = candidate.item.file
+                local removed = permanent and result.deleted or result.archived
+                removed[#removed + 1] = file
             else
-                result.failed[#result.failed + 1] = "Could not move to Shelf sync trash: " .. candidate.item.file
+                local action = permanent and "Could not permanently delete: " or "Could not move to Shelf sync trash: "
+                result.failed[#result.failed + 1] = action .. file
             end
         end
     end

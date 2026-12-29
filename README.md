@@ -1,6 +1,7 @@
 # Shelf sync for KOReader
 
-This branch adds an optional, reversible CWA deletion sync for the Kindle.
+This branch adds optional CWA deletion sync for the Kindle. It uses a
+recoverable trash by default; permanent deletion requires separate opt-in.
 See [README.local.md](README.local.md) for behavior, recovery and tests.
 
 A small KOReader plugin that keeps a folder on your e-reader in step with a
@@ -34,11 +35,12 @@ Calibre-Web Automated and the ZenUI/ZenOS plugin.
   a day automatically.
 - **Refreshes KOReader's library cache** for changed books, so covers, series
   and author groupings (including ZenUI's) show the new metadata.
-- **Never permanently deletes books.** With the optional CWA deletion sync
-  off, shelf sync does not remove local files. With it on, confirmed CWA
-  deletions can be moved to the Kindle's hidden trash folder. A book you
-  delete on the reader stays deleted; use *Forget download history* to fetch
-  missing books again.
+- **Optional CWA deletion sync.** With the option off, shelf sync does not
+  remove local books. With it on, verified CWA deletions go to the hidden
+  Kindle trash unless **Permanently delete instead of using trash** is enabled
+  and confirmed. Switching modes does not empty the existing trash. A book
+  you delete on the reader stays deleted; use *Forget download history* to
+  fetch missing books again.
 - **Keeps a log** (*View log*) with timings for each step.
 
 ## Install

@@ -3,8 +3,8 @@ Shelf sync core: reads an OPDS acquisition feed (e.g. a Calibre-Web shelf)
 and downloads the books that haven't been downloaded before. Books whose
 metadata changed on the server are downloaded again, replacing the old file.
 
-Runs in a subprocess, so it is allowed to block. An optional CWA mirror moves
-confirmed deletions to a device-local trash, never permanently deleting books.
+Runs in a subprocess, so it is allowed to block. The optional CWA mirror
+moves confirmed deletions to the device trash unless permanent mode is enabled.
 
 @module shelfsync_core
 --]]
@@ -616,6 +616,15 @@ function ShelfSync.koreaderIO(username, password, progress_file, shelf_url)
         end
         if not io_.makePath(target_dir) then return false end
         return os.rename(path, target) and true or false
+    end
+
+    function io_.deleteBook(dir, file)
+        local root = Files.kindleRoot(dir)
+        if not root or not Files.safeName(file) then return false end
+        local books = root .. "/Books"
+        local path = books .. "/" .. file
+        if attributes(books, "mode") ~= "directory" or not io_.isFile(path) then return false end
+        return os.remove(path) and true or false
     end
 
     -- Use the package named by container.xml, not an arbitrary .opf entry.

@@ -117,4 +117,22 @@ entries[3].size = 2 * 1024 * 1024
 reads = {}
 assert(not io_.readMetadata(target) and #reads == 1 and reads[1] == "META-INF/container.xml")
 os.remove(target)
+
+-- Stub the mounted Kindle and unlink operation: no real files are touched.
+local mode = { ["/mnt/us/Books"] = "directory", ["/mnt/us/Books/Book.epub"] = "file",
+    ["/mnt/us/Books/Alias.epub"] = "link", ["/mnt/us/Books/Book.sdr"] = "directory" }
+package.loaded["libs/libkoreader-lfs"].symlinkattributes = function(p, field)
+    if field == "mode" then return mode[p] end
+end
+local fs_io = S.koreaderIO(nil, nil, nil, home .. "/opds/shelf/1")
+local removed, remove = {}, os.remove
+os.remove = function(p) removed[#removed + 1] = p; return true end
+assert(not fs_io.deleteBook("/mnt/us/Other", "Book.epub"))
+assert(not fs_io.deleteBook("/mnt/us/.shelfsync-trash", "Book.epub"))
+assert(not fs_io.deleteBook("/mnt/us/Books", "../Book.epub"))
+assert(not fs_io.deleteBook("/mnt/us/Books", "Alias.epub"))
+assert(not fs_io.deleteBook("/mnt/us/Books", "Book.sdr"))
+assert(#removed == 0)
+assert(fs_io.deleteBook("/mnt/us/Books/", "Book.epub") and #removed == 1 and removed[1] == "/mnt/us/Books/Book.epub")
+os.remove = remove
 print("transport and EPUB metadata safety tests passed")

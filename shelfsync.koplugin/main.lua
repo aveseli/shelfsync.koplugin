@@ -4,11 +4,13 @@ Shelf sync: keeps a folder in step with a Calibre-Web shelf, over OPDS.
 Syncs when KOReader starts, on wake-up, when Wi-Fi connects, every
 15 minutes while KOReader is in use, and on demand. Automatic syncs are
 silently skipped when the server can't be reached (e.g. away from home).
-Books are only ever added or updated, never deleted.
+Removal is opt-in; verified CWA deletions go to the local trash unless the
+user explicitly chooses permanent deletion.
 
 @module koplugin.ShelfSync
 --]]
 
+local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
@@ -55,9 +57,24 @@ local function get(key)
     return value
 end
 
+local function removalScope(url, dir)
+    local root = Files.kindleRoot(dir)
+    if get("mirror_removed") ~= true or not root or not ShelfSync.origin(url)
+            or not url:match("^https?://[^/?#]+/opds/shelf/%d+/?$") then
+        return nil
+    end
+    return url .. "\n" .. dir, root .. "/.shelfsync-trash"
+end
+
 -- Shared by every plugin instance (FileManager and ReaderUI each get one)
 local sync_pid
 local started = false
+
+local function canChangeRemovalSettings()
+    if not sync_pid then return true end
+    UIManager:show(InfoMessage:new{ text = _("Wait for the current sync to finish.") })
+    return false
+end
 
 local function writeLog(lines)
     local old = {}
@@ -213,9 +230,13 @@ local function onSyncDone(result, manual, scope)
         settings:saveSetting("last_success", os.time())
         local updated = result.updated or {}
         local archived = result.archived or {}
+        local deleted = result.deleted or {}
         local summary = T(_("%1 new, %2 updated, %3 on shelf"), #result.downloaded, #updated, result.total)
         if #archived > 0 then
             summary = summary .. ", " .. T(_("%1 moved to trash"), #archived)
+        end
+        if #deleted > 0 then
+            summary = summary .. ", " .. T(_("%1 permanently deleted"), #deleted)
         end
         if #result.failed > 0 then
             summary = summary .. ", " .. T(_("%1 failed"), #result.failed)
@@ -234,6 +255,9 @@ local function onSyncDone(result, manual, scope)
         for _, file in ipairs(archived) do
             table.insert(log, "  Moved to Shelf sync trash: " .. file)
         end
+        for _, file in ipairs(deleted) do
+            table.insert(log, "  Permanently deleted from Kindle: " .. file)
+        end
         if result.checked and result.checked > 0 then
             table.insert(log, "  Checked embedded metadata of " .. result.checked .. " books")
         end
@@ -247,10 +271,10 @@ local function onSyncDone(result, manual, scope)
         for _, title in ipairs(result.skipped) do
             table.insert(log, "  Skipped: " .. title)
         end
-        if #result.downloaded > 0 or #archived > 0 then
+        if #result.downloaded > 0 or #archived > 0 or #deleted > 0 then
             refreshLibraryViews()
         end
-        if #result.downloaded > 0 or #updated > 0 or #archived > 0 or manual then
+        if #result.downloaded > 0 or #updated > 0 or #archived > 0 or #deleted > 0 or manual then
             local text = T(N_("Shelf sync: 1 new book", "Shelf sync: %1 new books", #result.downloaded),
                 #result.downloaded)
             if #updated > 0 then
@@ -258,6 +282,9 @@ local function onSyncDone(result, manual, scope)
             end
             if #archived > 0 then
                 text = text .. ", " .. T(_("%1 moved to trash"), #archived)
+            end
+            if #deleted > 0 then
+                text = text .. ", " .. T(_("%1 permanently deleted"), #deleted)
             end
             UIManager:show(Notification:new{ text = text })
         end
@@ -314,9 +341,10 @@ local function startSync(manual)
     }
     -- Only the existing managed Kindle Books folder is eligible. Sidecars and
     -- all folders outside Books remain untouched.
-    local kindle_root = dir:gsub("/+$", ""):match("^(/mnt/[%a-]+)/Books$")
-    if get("mirror_removed") == true and (kindle_root == "/mnt/us" or kindle_root == "/mnt/base-us") then
-        cfg.mirror_trash = kindle_root .. "/.shelfsync-trash"
+    local removal_scope, trash = removalScope(url, dir)
+    if removal_scope then
+        cfg.mirror_trash = trash
+        cfg.permanent_delete = settings:readSetting("permanent_delete_for") == removal_scope
         local reader = package.loaded["apps/reader/readerui"]
         local instance = reader and reader.instance
         cfg.open_file = instance and instance.document and instance.document.file
@@ -481,15 +509,22 @@ function ShelfSyncPlugin:showAddressDialog(touchmenu_instance)
                 {
                     text = _("Save"),
                     callback = function()
+                        if not canChangeRemovalSettings() then return end
                         local fields = dialog:getFields()
                         local url = normalizeUrl(fields[1])
                         if url and not ShelfSync.origin(url) then
                             UIManager:show(InfoMessage:new{ text = _("Enter a valid HTTP or HTTPS address without credentials in the URL.") })
                             return
                         end
+                        local username = fields[2] ~= "" and fields[2] or nil
+                        local password = fields[3] ~= "" and fields[3] or nil
+                        if url ~= settings:readSetting("url") or username ~= settings:readSetting("username")
+                                or password ~= settings:readSetting("password") then
+                            settings:saveSetting("permanent_delete_for", nil)
+                        end
                         settings:saveSetting("url", url)
-                        settings:saveSetting("username", fields[2] ~= "" and fields[2] or nil)
-                        settings:saveSetting("password", fields[3] ~= "" and fields[3] or nil)
+                        settings:saveSetting("username", username)
+                        settings:saveSetting("password", password)
                         settings:flush()
                         UIManager:close(dialog)
                         touchmenu_instance:updateItems()
@@ -582,14 +617,48 @@ function ShelfSyncPlugin:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("Move books deleted in CWA to Kindle trash"),
-                help_text = _("Only verified Shelf sync files in the Kindle Books folder are moved. Taking a book off the CWA shelf alone does not move it. Restore files manually from .shelfsync-trash on the Kindle drive."),
+                text = _("Remove books deleted in CWA"),
+                help_text = _("Only verified Shelf sync files in the Kindle Books folder are removed. Taking a book off the CWA shelf alone does not remove it. By default, removed files can be restored from .shelfsync-trash."),
                 checked_func = function()
-                    return get("mirror_removed")
+                    return get("mirror_removed") == true
                 end,
                 callback = function()
-                    settings:saveSetting("mirror_removed", not get("mirror_removed"))
+                    if not canChangeRemovalSettings() then return end
+                    settings:saveSetting("mirror_removed", get("mirror_removed") ~= true)
+                    settings:saveSetting("permanent_delete_for", nil)
                     settings:flush()
+                end,
+            },
+            {
+                text = _("Permanently delete instead of using trash"),
+                help_text = _("Skip Shelf sync trash for future verified CWA deletions. This does not empty the existing trash or remove reading notes."),
+                checked_func = function()
+                    local scope = removalScope(settings:readSetting("url"), get("dir"))
+                    return scope ~= nil and settings:readSetting("permanent_delete_for") == scope
+                end,
+                callback = function(touchmenu_instance)
+                    if not canChangeRemovalSettings() then return end
+                    local scope = removalScope(settings:readSetting("url"), get("dir"))
+                    if not scope then
+                        UIManager:show(InfoMessage:new{ text = _("Enable removal for a CWA shelf and the Kindle Books folder first.") })
+                        return
+                    end
+                    if settings:readSetting("permanent_delete_for") == scope then
+                        settings:saveSetting("permanent_delete_for", nil)
+                        settings:flush()
+                        return
+                    end
+                    UIManager:show(ConfirmBox:new{
+                        text = _("Permanently delete verified Kindle copies when their books are deleted in CWA? Shelf Sync will not keep a recoverable copy. Files already in the trash are not affected."),
+                        ok_text = _("Enable permanent deletion"),
+                        ok_callback = function()
+                            if not canChangeRemovalSettings()
+                                    or removalScope(settings:readSetting("url"), get("dir")) ~= scope then return end
+                            settings:saveSetting("permanent_delete_for", scope)
+                            settings:flush()
+                            if touchmenu_instance then touchmenu_instance:updateItems() end
+                        end,
+                    })
                 end,
             },
             {
@@ -616,6 +685,8 @@ function ShelfSyncPlugin:addToMainMenu(menu_items)
                         show_files = false,
                         path = lfs.attributes(dir, "mode") == "directory" and dir or "/mnt/us",
                         onConfirm = function(path)
+                            if not canChangeRemovalSettings() then return end
+                            if path ~= get("dir") then settings:saveSetting("permanent_delete_for", nil) end
                             settings:saveSetting("dir", path)
                             settings:flush()
                             touchmenu_instance:updateItems()

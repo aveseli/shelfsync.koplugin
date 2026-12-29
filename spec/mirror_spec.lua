@@ -21,7 +21,9 @@ local function case(opt)
     local c = { url = root .. "/opds/shelf/3", dir = dir, formats = { "epub" },
         mirror_trash = opt.off and nil or "/mnt/us/.shelfsync-trash", open_file = opt.open }
     if opt.off then c.mirror_trash = nil end
-    local changes, lookups, metadata_reads, control_reads = {}, 0, 0, 0
+    c.permanent_delete = opt.permanent
+    local changes, deleted = {}, {}
+    local lookups, metadata_reads, control_reads, removed_reads = 0, 0, 0, 0
     local history = {
         [key[1]] = { file = "Active.epub" },
         [key[2]] = { file = "Deleted.epub" },
@@ -63,6 +65,10 @@ local function case(opt)
                 return '{"uuid":"' .. id .. '"}'
             end
             if id == u[3] then return '{"uuid":"' .. id .. '"}' end
+            if id == u[2] then
+                removed_reads = removed_reads + 1
+                if opt.restored and removed_reads > 1 then return '{"uuid":"' .. id .. '"}' end
+            end
             if id == u[5] and opt.bad_lookup then return nil end
             return ""
         end,
@@ -71,8 +77,13 @@ local function case(opt)
             changes[uuid] = file
             return not opt.move_failed
         end,
+        deleteBook = function(folder, file)
+            assert(folder == dir)
+            deleted[file] = true
+            return not opt.delete_failed
+        end,
     }
-    return S.run(c, history, fake), changes, lookups
+    return S.run(c, history, fake), changes, lookups, deleted
 end
 local function count(t)
     local n = 0
@@ -100,4 +111,17 @@ for _, failure in ipairs(r.failed) do
     if failure:find("Could not move", 1, true) then archive_errors = archive_errors + 1 end
 end
 assert(r.history[key[2]] and r.history[key[5]] and archive_errors == 2 and #r.archived == 0)
-print("mirror safety tests passed")
+local deleted
+r, moved, n, deleted = case({permanent=true})
+assert(count(moved) == 0 and count(deleted) == 2 and deleted['Deleted.epub'] and deleted['New.mobi'])
+assert(#r.deleted == 2 and #r.archived == 0 and not r.history[key[2]])
+assert(not deleted['Off shelf.epub'] and r.history[key[3]])
+r, moved, n, deleted = case({permanent=true, restored=true})
+assert(count(moved) == 0 and not deleted['Deleted.epub'] and r.history[key[2]] and #r.deleted == 1)
+r, moved, n, deleted = case({permanent=true, delete_failed=true})
+assert(count(moved) == 0 and count(deleted) == 2 and #r.deleted == 0 and r.history[key[2]] and r.history[key[5]])
+for _, option in ipairs({"off", "bad_lookup", "lost_control", "empty", "offline", "loop"}) do
+    r, moved, n, deleted = case({permanent=true, [option]=true})
+    assert(count(moved) == 0 and count(deleted) == 0)
+end
+print("mirror and permanent-deletion safety tests passed")
