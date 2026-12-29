@@ -1,3 +1,11 @@
 *.part
 *.new
 .DS_Store
+__pycache__/
+/stock/
+.env
+.env.*
+**/shelfsync.lua
+**/shelfsync.lua.old
+**/shelfsync.log
+**/.shelfsync-trash/

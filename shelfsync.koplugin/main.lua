@@ -38,6 +38,7 @@ local defaults = {
     auto_sync = true,
     dir = nil, -- KOReader's home folder, see get()
     update_metadata = true,
+    mirror_removed = false,
     formats = "epub, azw3, mobi, pdf",
     interval_minutes = 15,
 }
@@ -205,7 +206,11 @@ local function onSyncDone(result, manual)
         end
         settings:saveSetting("last_success", os.time())
         local updated = result.updated or {}
+        local archived = result.archived or {}
         local summary = T(_("%1 new, %2 updated, %3 on shelf"), #result.downloaded, #updated, result.total)
+        if #archived > 0 then
+            summary = summary .. ", " .. T(_("%1 moved to trash"), #archived)
+        end
         if #result.failed > 0 then
             summary = summary .. ", " .. T(_("%1 failed"), #result.failed)
         end
@@ -220,6 +225,9 @@ local function onSyncDone(result, manual)
         for _, book in ipairs(updated) do
             table.insert(log, "  Updated: " .. book.title)
         end
+        for _, file in ipairs(archived) do
+            table.insert(log, "  Moved to Shelf sync trash: " .. file)
+        end
         if result.checked and result.checked > 0 then
             table.insert(log, "  Checked embedded metadata of " .. result.checked .. " books")
         end
@@ -233,17 +241,17 @@ local function onSyncDone(result, manual)
         for _, title in ipairs(result.skipped) do
             table.insert(log, "  No wanted format: " .. title)
         end
-        if #result.downloaded > 0 then
-            local FileManager = require("apps/filemanager/filemanager")
-            if FileManager.instance then
-                FileManager.instance:onRefresh()
-            end
+        if #result.downloaded > 0 or #archived > 0 then
+            refreshLibraryViews()
         end
-        if #result.downloaded > 0 or #updated > 0 or manual then
+        if #result.downloaded > 0 or #updated > 0 or #archived > 0 or manual then
             local text = T(N_("Shelf sync: 1 new book", "Shelf sync: %1 new books", #result.downloaded),
                 #result.downloaded)
             if #updated > 0 then
                 text = text .. ", " .. T(N_("1 updated", "%1 updated", #updated), #updated)
+            end
+            if #archived > 0 then
+                text = text .. ", " .. T(_("%1 moved to trash"), #archived)
             end
             UIManager:show(Notification:new{ text = text })
         end
@@ -297,6 +305,15 @@ local function startSync(manual)
         update_metadata = get("update_metadata"),
         deep_check = deep_check,
     }
+    -- Only the existing managed Kindle Books folder is eligible. Sidecars and
+    -- all folders outside Books remain untouched.
+    local kindle_root = dir:gsub("/+$", ""):match("^(/mnt/[%a-]+)/Books$")
+    if get("mirror_removed") and (kindle_root == "/mnt/us" or kindle_root == "/mnt/base-us") then
+        cfg.mirror_trash = kindle_root .. "/.shelfsync-trash"
+        local reader = package.loaded["apps/reader/readerui"]
+        local instance = reader and reader.instance
+        cfg.open_file = instance and instance.document and instance.document.file
+    end
     local username, password = settings:readSetting("username"), settings:readSetting("password")
 
     -- The download history belongs to one shelf and folder. After switching folders,
@@ -551,6 +568,17 @@ function ShelfSyncPlugin:addToMainMenu(menu_items)
                 end,
                 callback = function()
                     settings:saveSetting("update_metadata", not get("update_metadata"))
+                    settings:flush()
+                end,
+            },
+            {
+                text = _("Move books deleted in CWA to Kindle trash"),
+                help_text = _("Only verified Shelf sync files in the Kindle Books folder are moved. Taking a book off the CWA shelf alone does not move it. Restore files manually from .shelfsync-trash on the Kindle drive."),
+                checked_func = function()
+                    return get("mirror_removed")
+                end,
+                callback = function()
+                    settings:saveSetting("mirror_removed", not get("mirror_removed"))
                     settings:flush()
                 end,
             },

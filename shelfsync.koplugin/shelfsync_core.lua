@@ -3,7 +3,8 @@ Shelf sync core: reads an OPDS acquisition feed (e.g. a Calibre-Web shelf)
 and downloads the books that haven't been downloaded before. Books whose
 metadata changed on the server are downloaded again, replacing the old file.
 
-Runs in a subprocess, so it is allowed to block. It never deletes books.
+Runs in a subprocess, so it is allowed to block. An optional CWA mirror moves
+confirmed deletions to a device-local trash, never permanently deleting books.
 
 @module shelfsync_core
 --]]
@@ -238,7 +239,7 @@ function ShelfSync.run(cfg, history, io_)
     end
     progress("Checking shelf…")
 
-    local entries, seen, pages = {}, {}, 0
+    local entries, seen, present, pages = {}, {}, {}, 0
     local page_url = cfg.url
     while page_url and not seen[page_url] and pages < MAX_PAGES do
         seen[page_url] = true
@@ -258,6 +259,7 @@ function ShelfSync.run(cfg, history, io_)
         local feed = ShelfSync.parseFeed(body, page_url)
         for _, entry in ipairs(feed.entries) do
             table.insert(entries, entry)
+            if entry.id then present[entry.id] = true end
         end
         page_url = feed.next_url
     end
@@ -267,8 +269,8 @@ function ShelfSync.run(cfg, history, io_)
         return result
     end
 
-    -- Only books still on the shelf are remembered, so removing a book from
-    -- the shelf and adding it again downloads it again.
+    -- The mirror may also keep tracking files no longer on the shelf.
+    -- In ordinary sync, a book removed from the shelf is forgotten.
     local new_history = {}
     for i, entry in ipairs(entries) do
         local step = string.format(" %s (%d/%d)", entry.title, i, #entries)
@@ -291,6 +293,7 @@ function ShelfSync.run(cfg, history, io_)
                 local path = cfg.dir .. "/" .. prev.file
                 local changed = prev.meta and prev.meta ~= meta
                 local deep = cfg.deep_check and DEEP_CHECK_FORMATS[link.format] and io_.readMetadata
+                local signature = prev.signature
                 if cfg.update_metadata and (changed or deep) and io_.exists(path) then
                     progress((changed and "Updating" or "Checking") .. step)
                     local tmp = path .. ".new"
@@ -308,6 +311,7 @@ function ShelfSync.run(cfg, history, io_)
                         if not replace then
                             io_.remove(tmp)
                         elseif io_.replace(tmp, path) then
+                            signature = not DEEP_CHECK_FORMATS[link.format] and io_.signature and io_.signature(path) or nil
                             table.insert(result.updated, { title = entry.title, path = path })
                         else
                             io_.remove(tmp)
@@ -321,27 +325,31 @@ function ShelfSync.run(cfg, history, io_)
                         end
                     end
                 end
-                new_history[key] = { file = prev.file, meta = meta }
+                new_history[key] = { file = prev.file, meta = meta, signature = signature }
             else
                 local filename = io_.sanitize(ShelfSync.fileName(entry, link), cfg.dir)
                 local path = cfg.dir .. "/" .. filename
-                local ok, err = true, nil
+                local ok, err, signature = true, nil, nil
                 if not io_.exists(path) then
                     progress("Downloading" .. step)
                     local dl_start = now()
                     ok, err = io_.download(link.href, path)
                     timing("download: " .. entry.title, dl_start, ok and io_.size and io_.size(path))
                     if ok then
+                        signature = not DEEP_CHECK_FORMATS[link.format] and io_.signature and io_.signature(path) or nil
                         table.insert(result.downloaded, entry.title)
                     else
                         table.insert(result.failed, entry.title .. ": " .. tostring(err))
                     end
                 end
                 if ok then
-                    new_history[key] = { file = filename, meta = meta }
+                    new_history[key] = { file = filename, meta = meta, signature = signature }
                 end
             end
         end
+    end
+    if cfg.mirror_trash then
+        require("shelfsync_mirror").reconcile(cfg, history, new_history, present, page_url == nil, io_, result)
     end
     timing("total", started)
     result.history = new_history
@@ -367,7 +375,7 @@ function ShelfSync.koreaderIO(username, password, progress_file)
     end
 
     -- Follows redirects itself, so credentials are only ever sent to the original host
-    local function request(req_url, make_sink, block_timeout, total_timeout)
+    local function request(req_url, make_sink, block_timeout, total_timeout, no_redirect)
         local origin = req_url:match("^%a+://[^/?#]+")
         for _ = 1, 5 do
             local same_origin = req_url:match("^%a+://[^/?#]+") == origin
@@ -390,6 +398,7 @@ function ShelfSync.koreaderIO(username, password, progress_file)
             end
             local location = headers and headers.location
             if code >= 300 and code < 400 and location then
+                if no_redirect then return nil, "Unexpected redirect" end
                 local next_url = ShelfSync.absoluteUrl(req_url, location)
                 if req_url:match("^https:") and next_url:match("^http:") then
                     return nil, "Refused insecure redirect to " .. next_url
@@ -417,16 +426,20 @@ function ShelfSync.koreaderIO(username, password, progress_file)
         end
     end
 
-    function io_.fetch(feed_url)
+    function io_.fetch(feed_url, no_redirect)
         local chunks
         local ok, err, unreachable = request(feed_url, function()
             chunks = {}
             return socketutil.table_sink(chunks)
-        end, 5, 60) -- short connect timeout: fail fast when away from home
+        end, 5, 60, no_redirect) -- short connect timeout: fail fast when away from home
         if not ok then
             return nil, err, unreachable
         end
         return table.concat(chunks)
+    end
+
+    function io_.lookup(url)
+        return io_.fetch(url, true)
     end
 
     function io_.download(book_url, path)
@@ -457,6 +470,26 @@ function ShelfSync.koreaderIO(username, password, progress_file)
 
     function io_.remove(path)
         os.remove(path)
+    end
+
+    function io_.signature(path)
+        local size = lfs.attributes(path, "size")
+        local ok, digest = pcall(util.partialMD5, path)
+        if size and ok and digest then return tostring(size) .. ":" .. digest end
+    end
+
+    function io_.archive(path, trash, uuid, file)
+        -- Never overwrite an earlier trash entry, and don't move directories or sidecars.
+        local target_dir = trash .. "/" .. uuid
+        local target = target_dir .. "/" .. file
+        local attributes = lfs.symlinkattributes or lfs.attributes
+        if attributes(path, "mode") ~= "file" or attributes(target, "mode") then return false end
+        for _, dir in ipairs({ trash, target_dir }) do
+            local mode = attributes(dir, "mode")
+            if mode and mode ~= "directory" then return false end
+        end
+        if not io_.makePath(target_dir) then return false end
+        return os.rename(path, target) and true or false
     end
 
     -- The OPF <metadata> block of an EPUB, or nil
